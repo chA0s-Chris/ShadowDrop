@@ -11,6 +11,11 @@
   <ItemGroup>
     <PackageReference Include="AWSSDK.S3" />
     <PackageReference Include="Chaos.Mongo" />
+    <PackageReference Include="Chaos.Mongo.GridFS" />
+    <!-- Keep both direct references to prevent downgrades to Chaos.Mongo 1.0's lower
+         dependency minimums (MongoDB.Driver 3.9.0 and System.IO.Hashing 8.0.0). -->
+    <PackageReference Include="MongoDB.Driver" />
+    <PackageReference Include="System.IO.Hashing" />
     <PackageReference Include="LiteDB" />
     <PackageReference Include="Cronos" />
     <PackageReference Include="Serilog.AspNetCore" />

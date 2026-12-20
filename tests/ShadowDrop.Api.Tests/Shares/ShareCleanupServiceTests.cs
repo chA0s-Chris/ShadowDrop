@@ -831,6 +831,9 @@ public sealed class ShareCleanupServiceTests
 
     private sealed class AlwaysMissingBlobStorage : IBlobStorage
     {
+        public Task<UploadCompensationResult> CompensateUploadAsync(String blobKey, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
         public Task<Boolean> DeleteIfExistsAsync(String blobKey, CancellationToken cancellationToken) => Task.FromResult(false);
 
         public Task<Stream> OpenReadAsync(String blobKey, CancellationToken cancellationToken) => throw new NotSupportedException();
@@ -844,6 +847,9 @@ public sealed class ShareCleanupServiceTests
         public TaskCompletionSource AllowDeleteToFinish { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public TaskCompletionSource DeleteStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task<UploadCompensationResult> CompensateUploadAsync(String blobKey, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
 
         public async Task<Boolean> DeleteIfExistsAsync(String blobKey, CancellationToken cancellationToken)
         {
@@ -882,6 +888,9 @@ public sealed class ShareCleanupServiceTests
     {
         public Int32 DeleteCalls { get; private set; }
 
+        public Task<UploadCompensationResult> CompensateUploadAsync(String blobKey, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
         public Task<Boolean> DeleteIfExistsAsync(String blobKey, CancellationToken cancellationToken)
         {
             DeleteCalls++;
@@ -897,6 +906,9 @@ public sealed class ShareCleanupServiceTests
     private sealed class FailSecondDeleteBlobStorage : IBlobStorage
     {
         private Int32 _calls;
+
+        public Task<UploadCompensationResult> CompensateUploadAsync(String blobKey, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
 
         public Task<Boolean> DeleteIfExistsAsync(String blobKey, CancellationToken cancellationToken)
         {
@@ -1254,6 +1266,9 @@ public sealed class ShareCleanupServiceTests
     {
         private Int32 _calls;
 
+        public Task<UploadCompensationResult> CompensateUploadAsync(String blobKey, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
         public Task<Boolean> DeleteIfExistsAsync(String blobKey, CancellationToken cancellationToken) =>
             Task.FromResult(Interlocked.Increment(ref _calls) == 1);
 
@@ -1350,6 +1365,9 @@ public sealed class ShareCleanupServiceTests
         {
             _failure = failure;
         }
+
+        public Task<UploadCompensationResult> CompensateUploadAsync(String blobKey, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
 
         public Task<Boolean> DeleteIfExistsAsync(String blobKey, CancellationToken cancellationToken) => throw _failure;
 

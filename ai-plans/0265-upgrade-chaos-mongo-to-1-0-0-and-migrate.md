@@ -15,64 +15,64 @@ reservation completion must never cause deletion of content that a committed met
 
 ## Acceptance Criteria
 
-- [ ] The API and its tests resolve Chaos.Mongo and Chaos.Mongo.GridFS 1.0.0 and the latest stable MongoDB.Driver
+- [x] The API and its tests resolve Chaos.Mongo and Chaos.Mongo.GridFS 1.0.0 and the latest stable MongoDB.Driver
   release available at implementation time. Both graphs resolve System.IO.Hashing 10.0.11 or later.
-- [ ] Deployment guidance and the minimum-version integration fixture agree on MongoDB 7.0. Persistence tests pass
+- [x] Deployment guidance and the minimum-version integration fixture agree on MongoDB 7.0. Persistence tests pass
   on 7.0 standalone and the existing latest-stable standalone and replica set fixtures.
-- [ ] Concurrent calls to `MongoSerialization.EnsureConfigured()` return only after verifying the Standard
+- [x] Concurrent calls to `MongoSerialization.EnsureConfigured()` return only after verifying the Standard
   GUID serializer. Both registration orders work and incompatible serializers fail startup.
-- [ ] Existing share links return the expected plaintext for full and empty GridFS files and an HTTP
+- [x] Existing share links return the expected plaintext for full and empty GridFS files and an HTTP
   range reaching the final encryption chunk.
-- [ ] Both direct HTTP EOF checks reject extra bytes returned by an async-only stream.
-- [ ] A legacy custom-bucket HTTP range spans stored GridFS chunks and returns the expected bytes and
+- [x] Both direct HTTP EOF checks reject extra bytes returned by an async-only stream.
+- [x] A legacy custom-bucket HTTP range spans stored GridFS chunks and returns the expected bytes and
   range headers. CLI ranges return the expected encrypted chunks and metadata.
-- [ ] Legacy blobs support cross-chunk seeks without data or key changes. Successful deletion removes
+- [x] Legacy blobs support cross-chunk seeks without data or key changes. Successful deletion removes
   both the files document and all chunks for the GUID.
-- [ ] Missing reads throw `FileNotFoundException`. Missing and repeated deletes return `false` without removing
+- [x] Missing reads throw `FileNotFoundException`. Missing and repeated deletes return `false` without removing
   chunks that lack a files document. Malformed keys are still rejected.
-- [ ] GridFS corruption or a concurrent change or deletion detected on open or read yields the existing invalid-data
+- [x] GridFS corruption or a concurrent change or deletion detected on open or read yields the existing invalid-data
   response during resolution. Detection during streaming fails the transfer without reporting a successful EOF.
-- [ ] Cancellation before a GridFS delete prevents the call. Once started, the bucket delete completes
+- [x] Cancellation before a GridFS delete prevents the call. Once started, the bucket delete completes
   independently of caller cancellation.
-- [ ] New uploads stream from non-seekable sources and preserve the supplied GUID, blob key, filename, exact
+- [x] New uploads stream from non-seekable sources and preserve the supplied GUID, blob key, filename, exact
   encrypted bytes and reported length.
-- [ ] GridFS source failure or cancellation through the final check before completion triggers an
+- [x] GridFS source failure or cancellation through the final check before completion triggers an
   abort or compensation as applicable. Successful abort or compensation leaves no GridFS file or chunks for that upload.
   Duplicate IDs leave the original files document and chunks unchanged.
-- [ ] An ambiguous GridFS save retains the claim until expiry. The same applies if the source wrapper
+- [x] An ambiguous GridFS save retains the claim until expiry. The same applies if the source wrapper
   fails or observes cancellation after returning data to GridFS, even if the package cleans up successfully.
-- [ ] Across providers, cancellation at the final check skips completion and starts uncancelled cleanup.
-- [ ] For a returned blob, release the claim only after confirmed compensation. Retain the claim if
+- [x] Across providers, cancellation at the final check skips completion and starts uncancelled cleanup.
+- [x] For a returned blob, release the claim only after confirmed compensation. Retain the claim if
   compensation throws or returns an uncertain result, or if a failed filesystem save leaves cleanup uncertain.
-- [ ] A missing GridFS files document during compensation retains the claim and leaves residual chunks untouched.
-- [ ] Retained claims cause HTTP 400 before any same-ID write. A fresh reservation can proceed.
+- [x] A missing GridFS files document during compensation retains the claim and leaves residual chunks untouched.
+- [x] Retained claims cause HTTP 400 before any same-ID write. A fresh reservation can proceed.
   The CLI keeps its current retry policy.
-- [ ] Expired reservations cannot be claimed or completed. On release LiteDB removes expired claims.
+- [x] Expired reservations cannot be claimed or completed. On release LiteDB removes expired claims.
   MongoDB prunes them at the next reservation request.
-- [ ] Request cancellation cannot interrupt reservation completion once started. A confirmed rejection
+- [x] Request cancellation cannot interrupt reservation completion once started. A confirmed rejection
   triggers compensation. Indeterminate completion preserves the blob and any claim.
-- [ ] An error after confirmed completion leaves the committed record and blob intact, with no
+- [x] An error after confirmed completion leaves the committed record and blob intact, with no
   compensation or claim release.
-- [ ] If claim release throws, the service logs the uncertain release outcome at Error with the file ID
+- [x] If claim release throws, the service logs the uncertain release outcome at Error with the file ID
   and release exception and propagates the original upload exception.
-- [ ] ShadowDrop logs ambiguous writes and failed service cleanup at Error without masking the original
+- [x] ShadowDrop logs ambiguous writes and failed service cleanup at Error without masking the original
   exception. The GridFS adapter rethrows wrapper-reported source failures and cancellations unchanged
   without logging them at Error.
-- [ ] GridFS works with LiteDB and MongoDB metadata. Filesystem and S3 register no GridFS bucket or
+- [x] GridFS works with LiteDB and MongoDB metadata. Filesystem and S3 register no GridFS bucket or
   `IGridFSBucketProvider` and run no GridFS configurator.
   Provider-combination, MongoDB startup, readiness, cleanup-lease and sweep tests pass.
-- [ ] Fresh and populated buckets accept GUID uploads after startup creates the missing non-partial unique
+- [x] Fresh and populated buckets accept GUID uploads after startup creates the missing non-partial unique
   chunks index.
-- [ ] `docs/DEPLOYMENT.md` covers server upgrades, acknowledged writes, driver timeouts and pre-traffic checks.
-- [ ] The deployment guide distinguishes application privileges from index repair privileges, explains
+- [x] `docs/DEPLOYMENT.md` covers server upgrades, acknowledged writes, driver timeouts and pre-traffic checks.
+- [x] The deployment guide distinguishes application privileges from index repair privileges, explains
   when to create or unhide a chunks index and halts rollout on duplicate chunk pairs.
-- [ ] Read-only investigation guidance covers ShadowDrop errors and GridFS abort warnings.
+- [x] Read-only investigation guidance covers ShadowDrop errors and GridFS abort warnings.
   `docs/CLI.md` explains HTTP 400 on a retained claim and retry with a fresh reservation.
-- [ ] Automated tests cover the changed storage and reservation behavior, including diagnostics and
+- [x] Automated tests cover the changed storage and reservation behavior, including diagnostics and
   retries by both share cleanup and the upload sweep after interrupted deletes.
-- [ ] Tests exercise production startup and an upload and read with LiteDB metadata and a custom GridFS
+- [x] Tests exercise production startup and an upload and read with LiteDB metadata and a custom GridFS
   bucket. A user with only database `readWrite` passes startup, readiness and an upload, read and delete check.
-- [ ] Scoped `./inspect_code.sh` on uncommitted changes reports no warnings or errors.
+- [x] Scoped `./inspect_code.sh` on uncommitted changes reports no warnings or errors.
   `dotnet build -c Release ShadowDrop.slnx` and `dotnet test ShadowDrop.slnx` pass with Docker available.
 
 ## Technical Details

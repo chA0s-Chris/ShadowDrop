@@ -8,13 +8,31 @@ using MongoDB.Bson.Serialization.Serializers;
 
 internal static class MongoSerialization
 {
-    private static Int32 Configured;
+    private static readonly Lazy<Boolean> Configured = new(RegisterAndVerify);
 
-    public static void EnsureConfigured()
+    // Tests install a barrier only in their isolated assembly load context.
+    internal static Action? BeforeVerification { private get; set; }
+
+    public static void EnsureConfigured() => _ = Configured.Value;
+
+    private static Boolean RegisterAndVerify()
     {
-        if (Interlocked.Exchange(ref Configured, 1) == 0)
+        const String error = "ShadowDrop requires the Standard BSON GUID representation.";
+        try
         {
-            BsonSerializer.RegisterSerializer(new GuidSerializer(GuidRepresentation.Standard));
+            BsonSerializer.TryRegisterSerializer(new GuidSerializer(GuidRepresentation.Standard));
         }
+        catch (BsonSerializationException exception)
+        {
+            throw new InvalidOperationException(error, exception);
+        }
+
+        BeforeVerification?.Invoke();
+        if (BsonSerializer.LookupSerializer<Guid>() is not GuidSerializer { GuidRepresentation: GuidRepresentation.Standard })
+        {
+            throw new InvalidOperationException(error);
+        }
+
+        return true;
     }
 }

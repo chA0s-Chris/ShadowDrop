@@ -537,6 +537,16 @@ nothing, and exits non-zero. Resolving the limit is mandatory: against a server
 that does not expose it, every upload fails before transfer. If an upload fails
 mid-batch, remaining files are not attempted and the command exits non-zero.
 
+### Retrying an interrupted upload
+
+Automatic retries after a transport failure or inactivity timeout reuse the
+same reserved file ID. While cleanup is pending or the server retains the
+claim because a write or cleanup may have succeeded only in part, a retry
+with that ID returns HTTP 400 before another blob is written. The CLI stops
+retrying on that response. Run the upload again to obtain a fresh reservation.
+Keep the previous file ID for the operator to [investigate separately](DEPLOYMENT.md#investigating-interrupted-deletes-and-uncertain-uploads).
+A lost response can also mean the original upload completed.
+
 ## Downloading
 
 ### Separate-key download

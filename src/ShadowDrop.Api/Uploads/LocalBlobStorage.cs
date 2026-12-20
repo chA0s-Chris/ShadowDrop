@@ -7,11 +7,18 @@ using ShadowDrop.Api.Infrastructure.Storage;
 
 public sealed class LocalBlobStorage : IBlobStorage
 {
+    private readonly Action<String> _deleteDirectory;
+    private readonly Action<String> _deleteFile;
     private readonly ILogger<LocalBlobStorage> _logger;
     private readonly String _storageRoot;
 
     public LocalBlobStorage(ShadowDropOptions options, ILogger<LocalBlobStorage> logger)
+        : this(options, logger, File.Delete, Directory.Delete) { }
+
+    internal LocalBlobStorage(ShadowDropOptions options, ILogger<LocalBlobStorage> logger, Action<String> deleteFile, Action<String> deleteDirectory)
     {
+        _deleteFile = deleteFile;
+        _deleteDirectory = deleteDirectory;
         _logger = logger;
         _storageRoot = options.Storage.LocalRoot;
         FileSystemAccessPermissions.EnsureOwnerOnlyDirectory(_storageRoot);
@@ -25,21 +32,28 @@ public sealed class LocalBlobStorage : IBlobStorage
 
     private Boolean DeleteBlobFile(String blobPath)
     {
-        if (!File.Exists(blobPath))
+        try
+        {
+            _ = File.GetAttributes(blobPath);
+            _deleteFile(blobPath);
+        }
+        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
         {
             return false;
         }
 
-        File.Delete(blobPath);
-
-        var directory = Path.GetDirectoryName(blobPath);
-        while (!String.IsNullOrEmpty(directory)
-               && !String.Equals(directory, _storageRoot, StringComparison.Ordinal)
-               && Directory.Exists(directory)
-               && !Directory.EnumerateFileSystemEntries(directory).Any())
+        try
         {
-            Directory.Delete(directory);
-            directory = Path.GetDirectoryName(directory);
+            var directory = Path.GetDirectoryName(blobPath);
+            if (!String.IsNullOrEmpty(directory) && !String.Equals(directory, _storageRoot, StringComparison.Ordinal)
+                                                 && !Directory.EnumerateFileSystemEntries(directory).Any())
+            {
+                _deleteDirectory(directory);
+            }
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            UploadFailure.TryLog(() => _logger.LogWarning(exception, "Could not prune the empty directory after blob deletion."));
         }
 
         return true;
@@ -47,12 +61,18 @@ public sealed class LocalBlobStorage : IBlobStorage
 
     private String ResolveBlobPath(String blobKey) => Path.Combine(_storageRoot, blobKey);
 
+    public async Task<UploadCompensationResult> CompensateUploadAsync(String blobKey, CancellationToken cancellationToken)
+    {
+        await DeleteIfExistsAsync(blobKey, cancellationToken);
+        return UploadCompensationResult.Confirmed;
+    }
+
     public Task<Boolean> DeleteIfExistsAsync(String blobKey, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
         var deleted = DeleteBlobFile(ResolveBlobPath(blobKey));
-        _logger.LogDebug("Blob delete completed. BlobKey: {BlobKey}; Deleted: {Deleted}", blobKey, deleted);
+        UploadFailure.TryLog(() => _logger.LogDebug("Blob delete completed. BlobKey: {BlobKey}; Deleted: {Deleted}", blobKey, deleted));
         return Task.FromResult(deleted);
     }
 
@@ -118,23 +138,24 @@ public sealed class LocalBlobStorage : IBlobStorage
             // request body is read while copying. They are routine outcomes, not storage failures.
             if (exception is UploadValidationException or UploadPayloadTooLargeException or OperationCanceledException)
             {
-                _logger.LogDebug("Blob save aborted. BlobKey: {BlobKey}", blobKey);
+                UploadFailure.TryLog(() => _logger.LogDebug("Blob save aborted. BlobKey: {BlobKey}", blobKey));
             }
             else
             {
-                _logger.LogError(exception, "Blob save failed. BlobKey: {BlobKey}", blobKey);
+                UploadFailure.TryLog(() => _logger.LogError(exception, "Blob save failed. BlobKey: {BlobKey}", blobKey));
             }
 
             try
             {
-                if (blobCreated && File.Exists(blobPath))
+                if (blobCreated)
                 {
                     DeleteBlobFile(blobPath);
                 }
             }
-            catch
+            catch (Exception cleanupException)
             {
-                // best-effort cleanup after a failed write
+                UploadFailure.RetainClaim(exception);
+                UploadFailure.TryLog(() => _logger.LogError(cleanupException, "Failed upload may have left an orphan. FileId: {FileId}; BlobKey: {BlobKey}", fileId, blobKey));
             }
 
             throw;

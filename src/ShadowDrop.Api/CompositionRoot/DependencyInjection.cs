@@ -3,6 +3,8 @@
 namespace ShadowDrop.Api.CompositionRoot;
 
 using Chaos.Mongo;
+using Chaos.Mongo.GridFS;
+using MongoDB.Bson;
 using Serilog;
 using ShadowDrop.Api.Configuration;
 using ShadowDrop.Api.Downloads;
@@ -35,19 +37,24 @@ public static class DependencyInjection
         if (mongoRequired)
         {
             MongoSerialization.EnsureConfigured();
-            builder.Services.AddMongo(shadowDropOptions.Mongo.ConnectionString,
-                                      shadowDropOptions.Mongo.DatabaseName,
-                                      options =>
-                                      {
-                                          options.UseDefaultCollectionNames = false;
-                                          options.RunConfiguratorsOnStartup = false;
-                                          options.AddMapping<MongoUploadedFileDocument>("uploaded_files");
-                                          options.AddMapping<MongoShareDocument>("shares");
-                                          options.AddMapping<MongoShareOperationClaimDocument>("share_operation_claims");
-                                          options.AddMapping<MongoAdminTokenCredentialDocument>("admin_tokens");
-                                          options.AddMapping<MongoUploadCredentialDocument>("upload_credentials");
-                                      })
-                   .WithConfigurator<ShadowDropMongoConfigurator>();
+            var mongo = builder.Services.AddMongo(shadowDropOptions.Mongo.ConnectionString,
+                                                  shadowDropOptions.Mongo.DatabaseName,
+                                                  options =>
+                                                  {
+                                                      options.UseDefaultCollectionNames = false;
+                                                      options.RunConfiguratorsOnStartup = false;
+                                                      options.AddMapping<MongoUploadedFileDocument>("uploaded_files");
+                                                      options.AddMapping<MongoShareDocument>("shares");
+                                                      options.AddMapping<MongoShareOperationClaimDocument>("share_operation_claims");
+                                                      options.AddMapping<MongoAdminTokenCredentialDocument>("admin_tokens");
+                                                      options.AddMapping<MongoUploadCredentialDocument>("upload_credentials");
+                                                  })
+                               .WithConfigurator<ShadowDropMongoConfigurator>();
+            if (shadowDropOptions.Storage.Provider == BlobStorageProvider.MongoGridFs)
+            {
+                mongo.WithGridFS(grid => grid.WithBucket<BsonDocument, Guid>(shadowDropOptions.Storage.GridFsBucketName));
+            }
+
             builder.Services.AddSingleton<IOperationalDependencyProbe, MongoOperationalDependencyProbe>();
         }
 

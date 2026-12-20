@@ -679,6 +679,19 @@ public sealed class DownloadFileService
                 using var derivedShareSecret = ShareSecret.FromBytes(shareSecret);
                 var context = new FileEncryptionContext(uploadedFile.FileId, kdfSalt);
                 contentKey = ChunkEncryptionService.DeriveContentKey(derivedShareSecret, context);
+                if (uploadedFile.ChunkCount == 0)
+                {
+                    if (uploadedFile.PlaintextLength != 0 || uploadedFile.EncryptedLength != 0
+                                                          || await encryptedContent.ReadAsync(new Byte[1], cancellationToken) != 0)
+                    {
+                        throw new EndOfStreamException("Encrypted stream contained unexpected trailing data.");
+                    }
+
+                    stream = new DirectHttpDecryptingStream(encryptedContent, contentKey, kdfSalt, uploadedFile, shareSecret, 0, 0, 0, 0);
+                    contentKey = null;
+                    return stream;
+                }
+
                 var range = requestedRange ?? new RequestedPlaintextRangeContract
                 {
                     Start = 0,
@@ -703,15 +716,8 @@ public sealed class DownloadFileService
                                                         range.End - range.Start,
                                                         remainingSpanPlaintextLength);
                 contentKey = null;
-                if (uploadedFile.ChunkCount > 0)
-                {
-                    await stream.LoadNextChunkAsync(cancellationToken);
-                    stream._currentChunkOffset = chunkRange.OffsetInFirstChunk;
-                }
-                else if (stream._encryptedContent.ReadByte() != -1)
-                {
-                    throw new EndOfStreamException("Encrypted stream contained unexpected trailing data.");
-                }
+                await stream.LoadNextChunkAsync(cancellationToken);
+                stream._currentChunkOffset = chunkRange.OffsetInFirstChunk;
 
                 return stream;
             }
@@ -832,8 +838,8 @@ public sealed class DownloadFileService
 
             if (_nextChunkIndex == _uploadedFile.ChunkCount)
             {
-                var trailingByte = _encryptedContent.ReadByte();
-                if (_remainingSpanPlaintextLength != 0 || trailingByte != -1)
+                var trailingBytes = await _encryptedContent.ReadAsync(new Byte[1], cancellationToken);
+                if (_remainingSpanPlaintextLength != 0 || trailingBytes != 0)
                 {
                     throw new EndOfStreamException("Encrypted stream length did not match metadata.");
                 }

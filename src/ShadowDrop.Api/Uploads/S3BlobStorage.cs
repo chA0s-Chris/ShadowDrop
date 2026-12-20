@@ -101,6 +101,12 @@ public sealed class S3BlobStorage : IBlobStorage
         }
     }
 
+    public async Task<UploadCompensationResult> CompensateUploadAsync(String blobKey, CancellationToken cancellationToken)
+    {
+        await DeleteIfExistsAsync(blobKey, cancellationToken);
+        return UploadCompensationResult.Confirmed;
+    }
+
     public async Task<Boolean> DeleteIfExistsAsync(String blobKey, CancellationToken cancellationToken)
     {
         var objectKey = S3ObjectKey.Build(blobKey, _keyPrefix);

@@ -7,5 +7,8 @@ using NUnit.Framework;
 [TestFixture]
 public sealed class MinimumSupportedMongoStandalonePersistenceIntegrationTests : MongoPersistenceIntegrationTests
 {
+    [Test]
+    public Task GridFsAbort_ShouldRetainClaimWhenChunkCleanupTimesOut() => VerifyFailedAbortAsync();
+
     protected override String MongoImage => MongoDbTestImages.MinimumSupported;
 }

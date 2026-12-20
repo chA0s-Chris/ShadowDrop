@@ -2,22 +2,19 @@
 // This file is licensed under the MIT license. See LICENSE in the project root for more information.
 namespace ShadowDrop.Api.Uploads;
 
-using Chaos.Mongo;
-using MongoDB.Driver.GridFS;
-using ShadowDrop.Api.Configuration;
+using Chaos.Mongo.GridFS;
+using MongoDB.Bson;
+using System.Runtime.ExceptionServices;
 
 public sealed class MongoGridFsBlobStorage : IBlobStorage
 {
-    private readonly GridFSBucket<Guid> _bucket;
+    private readonly IGridFSBucket<BsonDocument, Guid> _bucket;
     private readonly ILogger<MongoGridFsBlobStorage> _logger;
 
-    public MongoGridFsBlobStorage(IMongoHelper mongo, ShadowDropOptions options, ILogger<MongoGridFsBlobStorage> logger)
+    public MongoGridFsBlobStorage(IGridFSBucket<BsonDocument, Guid> bucket, ILogger<MongoGridFsBlobStorage> logger)
     {
         _logger = logger;
-        _bucket = new GridFSBucket<Guid>(mongo.Database, new GridFSBucketOptions
-        {
-            BucketName = options.Storage.GridFsBucketName
-        });
+        _bucket = bucket;
     }
 
     private static Guid ParseBlobKey(String blobKey)
@@ -31,12 +28,18 @@ public sealed class MongoGridFsBlobStorage : IBlobStorage
         return fileId;
     }
 
+    public async Task<UploadCompensationResult> CompensateUploadAsync(String blobKey, CancellationToken cancellationToken)
+        => await DeleteIfExistsAsync(blobKey, cancellationToken)
+            ? UploadCompensationResult.Confirmed
+            : UploadCompensationResult.Uncertain;
+
     public async Task<Boolean> DeleteIfExistsAsync(String blobKey, CancellationToken cancellationToken)
     {
         var fileId = ParseBlobKey(blobKey);
         try
         {
-            await _bucket.DeleteAsync(fileId, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            await _bucket.DeleteAsync(fileId, cancellationToken: CancellationToken.None);
             return true;
         }
         catch (GridFSFileNotFoundException)
@@ -50,10 +53,11 @@ public sealed class MongoGridFsBlobStorage : IBlobStorage
         var fileId = ParseBlobKey(blobKey);
         try
         {
-            return await _bucket.OpenDownloadStreamAsync(fileId, new GridFSDownloadOptions
-            {
-                Seekable = true
-            }, cancellationToken);
+            return new GridFsReadStream(await _bucket.OpenDownloadStreamAsync(fileId, cancellationToken: cancellationToken));
+        }
+        catch (Exception exception) when (exception is GridFSCorruptFileException or GridFSFileChangedException)
+        {
+            throw new InvalidDataException("GridFS content is invalid or changed.", exception);
         }
         catch (GridFSFileNotFoundException exception)
         {
@@ -65,55 +69,35 @@ public sealed class MongoGridFsBlobStorage : IBlobStorage
     {
         ArgumentNullException.ThrowIfNull(encryptedContent);
         var blobKey = fileId.ToString("N");
-        GridFSUploadStream<Guid>? upload = null;
+        using var source = new GridFsUploadSource(encryptedContent, cancellationToken);
         try
         {
-            upload = await _bucket.OpenUploadStreamAsync(fileId, blobKey, cancellationToken: cancellationToken);
-            await using var countingStream = new CountingWriteStream(upload);
-            await encryptedContent.CopyToAsync(countingStream, cancellationToken);
-            await countingStream.FlushAsync(cancellationToken);
-            await upload.CloseAsync(cancellationToken);
-            return new UploadBlobDescriptor(blobKey, countingStream.BytesWritten);
+            var file = await _bucket.UploadFromStreamAsync(fileId, blobKey, source, cancellationToken: CancellationToken.None);
+            return new UploadBlobDescriptor(blobKey, file.Length);
         }
         catch (Exception exception)
         {
-            if (upload is not null)
+            if (source.Failure is { } failure)
             {
-                try
+                // GridFS does not tell us whether abort cleanup succeeded.
+                if (source.DeliveredData)
                 {
-                    await upload.AbortAsync(CancellationToken.None);
-                }
-                catch (Exception abortException)
-                {
-                    _logger.LogError(abortException,
-                                     "GridFS upload abort failed; chunk documents may remain. BlobKey: {BlobKey}",
-                                     blobKey);
+                    UploadFailure.RetainClaim(failure);
                 }
 
-                try
+                // A throwing warning logger during abort can mask the original read error.
+                if (!ReferenceEquals(exception, failure))
                 {
-                    _ = await DeleteIfExistsAsync(blobKey, CancellationToken.None);
-                }
-                catch (Exception cleanupException)
-                {
-                    _logger.LogError(cleanupException,
-                                     "GridFS upload cleanup failed; file or chunk documents may remain. BlobKey: {BlobKey}",
-                                     blobKey);
+                    ExceptionDispatchInfo.Throw(failure);
                 }
             }
+            else if (source.ReadAttempted)
+            {
+                UploadFailure.RetainClaim(exception);
+                UploadFailure.TryLog(() => _logger.LogError(exception, "GridFS write uncertain. Orphaned file or chunks may remain. BlobKey: {BlobKey}", blobKey));
+            }
 
-            _logger.Log(exception is OperationCanceledException ? LogLevel.Debug : LogLevel.Error,
-                        exception,
-                        "GridFS blob save failed. BlobKey: {BlobKey}",
-                        blobKey);
             throw;
-        }
-        finally
-        {
-            if (upload is not null)
-            {
-                await upload.DisposeAsync();
-            }
         }
     }
 }

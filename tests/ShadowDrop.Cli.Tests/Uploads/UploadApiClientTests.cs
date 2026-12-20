@@ -77,6 +77,21 @@ public sealed class UploadApiClientTests
     }
 
     [Test]
+    public async Task UploadAsync_ShouldReuseReservationAndStopOnBadRequestAfterTransportFailure()
+    {
+        using var secret = ShareSecret.Generate();
+        using var fixture = new UploadFilePlanFixture();
+        var handler = new RetainedClaimHandler();
+        using var client = new HttpClient(handler);
+        var sut = new UploadApiClient(client);
+        var uploading = sut.UploadAsync(ServerUrl, "token", fixture.Plan, secret, null, CancellationToken.None);
+        Func<Task> upload = () => uploading;
+
+        await upload.Should().ThrowAsync<UploadCommandException>();
+        handler.Attempts.Should().Equal(fixture.FileId, fixture.FileId);
+    }
+
+    [Test]
     public async Task UploadAsync_ShouldRetryTransientNetworkFailure_AndSucceed()
     {
         using var shareSecret = ShareSecret.Generate();
@@ -292,6 +307,20 @@ public sealed class UploadApiClientTests
         document.RootElement.GetProperty("fileId").GetGuid().Should().Be(fileId);
         document.RootElement.GetProperty("originalFileName").GetString().Should().Be("payload.bin");
         document.RootElement.GetProperty("plaintextSha256").ValueKind.Should().Be(JsonValueKind.Null);
+    }
+
+    private sealed class RetainedClaimHandler : HttpMessageHandler
+    {
+        public List<Guid> Attempts { get; } = [];
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var multipart = request.Content.Should().BeOfType<MultipartFormDataContent>().Subject;
+            var metadata = await multipart.First().ReadAsStringAsync(cancellationToken);
+            using var json = JsonDocument.Parse(metadata);
+            Attempts.Add(json.RootElement.GetProperty("fileId").GetGuid());
+            return Attempts.Count == 1 ? throw new HttpRequestException("lost reply") : new HttpResponseMessage(HttpStatusCode.BadRequest);
+        }
     }
 
     private sealed class StallFirstAttemptHandler : HttpMessageHandler

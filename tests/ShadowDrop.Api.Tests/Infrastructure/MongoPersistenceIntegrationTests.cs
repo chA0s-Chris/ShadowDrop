@@ -4,6 +4,7 @@ namespace ShadowDrop.Tests.Infrastructure;
 
 using Chaos.Mongo;
 using Chaos.Mongo.Configuration;
+using Chaos.Mongo.GridFS;
 using FluentAssertions;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
@@ -27,7 +28,7 @@ using Testcontainers.MongoDb;
 [Category("Integration")]
 [Category("MongoIntegration")]
 [NonParallelizable]
-public abstract class MongoPersistenceIntegrationTests
+public abstract partial class MongoPersistenceIntegrationTests
 {
     private MongoDbContainer _container;
     private IMongoHelper _mongo;
@@ -42,6 +43,11 @@ public abstract class MongoPersistenceIntegrationTests
                       // register rseq first. Remove this when SERVER-121912 is fixed in every tested MongoDB image.
                       // Source: https://jira.mongodb.org/browse/SERVER-121912
                       .WithEnvironment("GLIBC_TUNABLES", "glibc.pthread.rseq=1");
+        if (MongoImage == MongoDbTestImages.MinimumSupported)
+        {
+            builder = builder.WithCommand("--setParameter", "enableTestCommands=1");
+        }
+
         if (UseReplicaSet)
         {
             builder = builder.WithReplicaSet();
@@ -269,12 +275,20 @@ public abstract class MongoPersistenceIntegrationTests
     }
 
     [Test]
-    public async Task GridFsStorage_ShouldStreamSeekDeleteAndCleanUpFailedUploads()
+    public async Task GridFsStorage_ShouldStreamSeekAndDelete()
     {
         var storage = _services.GetRequiredService<MongoGridFsBlobStorage>();
         var fileId = Guid.NewGuid();
         var content = Enumerable.Range(0, 700_000).Select(value => (Byte)(value % 251)).ToArray();
-        var descriptor = await storage.SaveAsync(fileId, new MemoryStream(content), CancellationToken.None);
+        var descriptor = await storage.SaveAsync(fileId, new BatchSource(content), CancellationToken.None);
+        var original = await Files(_mongo).Find(FileFilter(fileId)).SingleAsync();
+        original["filename"].AsString.Should().Be(fileId.ToString("N"));
+        var chunks = await Chunks(_mongo).Find(ChunkFilter(fileId)).SortBy(x => x["n"]).ToListAsync();
+        chunks.SelectMany(x => x["data"].AsBsonBinaryData.Bytes).Should().Equal(content);
+        var duplicate = () => storage.SaveAsync(fileId, new MemoryStream([0]), CancellationToken.None);
+        await duplicate.Should().ThrowAsync<InvalidOperationException>();
+        (await Files(_mongo).Find(FileFilter(fileId)).SingleAsync()).Should().Equal(original);
+        (await Chunks(_mongo).Find(ChunkFilter(fileId)).SortBy(x => x["n"]).ToListAsync()).Should().Equal(chunks);
         descriptor.BlobKey.Should().Be(fileId.ToString("N"));
         descriptor.WrittenLength.Should().Be(content.Length);
 
@@ -291,18 +305,6 @@ public abstract class MongoPersistenceIntegrationTests
         (await storage.DeleteIfExistsAsync(descriptor.BlobKey, CancellationToken.None)).Should().BeFalse();
         var openMissing = async () => await storage.OpenReadAsync(descriptor.BlobKey, CancellationToken.None);
         await openMissing.Should().ThrowAsync<FileNotFoundException>();
-
-        var failedId = Guid.NewGuid();
-        var save = async () => await storage.SaveAsync(
-            failedId, new FailAfterStream(content, 400_000, new IOException("injected upload failure")), CancellationToken.None);
-        await save.Should().ThrowAsync<IOException>().WithMessage("injected upload failure");
-        await AssertGridFsUploadWasRemovedAsync(failedId);
-
-        var cancelledId = Guid.NewGuid();
-        var cancelledSave = async () => await storage.SaveAsync(
-            cancelledId, new FailAfterStream(content, 400_000, new OperationCanceledException("injected cancellation")), CancellationToken.None);
-        await cancelledSave.Should().ThrowAsync<OperationCanceledException>().WithMessage("injected cancellation");
-        await AssertGridFsUploadWasRemovedAsync(cancelledId);
     }
 
     [Test]
@@ -677,7 +679,7 @@ public abstract class MongoPersistenceIntegrationTests
 
         result.Failures.Should().Be(0);
         (await uploads.GetAsync(unreferenced, CancellationToken.None)).Should().BeNull();
-        await AssertGridFsUploadWasRemovedAsync(unreferenced);
+        await AssertEmptyAsync(_mongo, unreferenced);
         (await uploads.GetAsync(referenced, CancellationToken.None)).Should().NotBeNull("a referenced upload is never reclaimed");
         (await uploads.GetAsync(recent, CancellationToken.None)).Should().NotBeNull("an upload inside the grace period is never reclaimed");
 
@@ -780,7 +782,7 @@ public abstract class MongoPersistenceIntegrationTests
         // Only once the stamp itself has aged past the retention does the record become eligible.
         reclaiming.Failures.Should().Be(0);
         (await uploads.GetAsync(fileId, CancellationToken.None)).Should().BeNull();
-        await AssertGridFsUploadWasRemovedAsync(fileId);
+        await AssertEmptyAsync(_mongo, fileId);
     }
 
     [Test]
@@ -1030,13 +1032,20 @@ public abstract class MongoPersistenceIntegrationTests
         return fileId;
     }
 
-    private static ServiceProvider CreateMongoServiceProvider(ShadowDropOptions options)
+    private static ServiceProvider CreateMongoServiceProvider(ShadowDropOptions options, Action<MongoClientSettings>? configure = null, ILoggerProvider? logs = null)
     {
         var services = new ServiceCollection();
         services.AddLogging();
+        if (logs is not null)
+        {
+            services.AddSingleton(logs);
+        }
+
         services.AddSingleton(options);
         services.AddMongo(options.Mongo.ConnectionString, options.Mongo.DatabaseName, mongoOptions =>
                 {
+                    mongoOptions.ConfigureClientSettings = configure;
+                    mongoOptions.RunConfiguratorsOnStartup = false;
                     mongoOptions.UseDefaultCollectionNames = false;
                     mongoOptions.AddMapping<MongoUploadedFileDocument>("uploaded_files");
                     mongoOptions.AddMapping<MongoShareDocument>("shares");
@@ -1044,7 +1053,8 @@ public abstract class MongoPersistenceIntegrationTests
                     mongoOptions.AddMapping<MongoAdminTokenCredentialDocument>("admin_tokens");
                     mongoOptions.AddMapping<MongoUploadCredentialDocument>("upload_credentials");
                 })
-                .WithConfigurator<ShadowDropMongoConfigurator>();
+                .WithConfigurator<ShadowDropMongoConfigurator>()
+                .WithGridFS(grid => grid.WithBucket<BsonDocument, Guid>(options.Storage.GridFsBucketName));
         services.AddSingleton<MongoUploadedFileMetadataRepository>();
         services.AddSingleton<MongoShareMetadataRepository>();
         services.AddSingleton<MongoShareOperationClaimRepository>();
@@ -1058,7 +1068,7 @@ public abstract class MongoPersistenceIntegrationTests
         new(shareId, token, DateTimeOffset.UtcNow, expiresAtUtc ?? DateTimeOffset.UtcNow.AddHours(1), null, ShareCleanupState.Pending,
             false, null, [new ShareFileEntryRecord(fileId, "file.bin", null)]);
 
-    private static UploadSweepService CreateSweepService(IServiceProvider services, ShadowDropOptions? options = null)
+    private static UploadSweepService CreateSweepService(IServiceProvider services, ShadowDropOptions? options = null, IBlobStorage? storage = null)
     {
         var shares = services.GetRequiredService<MongoShareMetadataRepository>();
         var claims = services.GetRequiredService<MongoShareOperationClaimRepository>();
@@ -1067,7 +1077,7 @@ public abstract class MongoPersistenceIntegrationTests
                                       shares,
                                       claims,
                                       new ShareCreationClaimReconciler(claims, shares, loggerFactory.CreateLogger<ShareCreationClaimReconciler>()),
-                                      services.GetRequiredService<MongoGridFsBlobStorage>(),
+                                      storage ?? services.GetRequiredService<MongoGridFsBlobStorage>(),
                                       options ?? new ShadowDropOptions(),
                                       TimeProvider.System,
                                       loggerFactory.CreateLogger<UploadSweepService>());
@@ -1098,16 +1108,6 @@ public abstract class MongoPersistenceIntegrationTests
         }
     }
 
-    private async Task AssertGridFsUploadWasRemovedAsync(Guid fileId)
-    {
-        var fileCount = await _mongo.Database.GetCollection<BsonDocument>("shadowdrop_test_blobs.files")
-                                    .CountDocumentsAsync(Builders<BsonDocument>.Filter.Eq("_id", fileId));
-        var chunkCount = await _mongo.Database.GetCollection<BsonDocument>("shadowdrop_test_blobs.chunks")
-                                     .CountDocumentsAsync(Builders<BsonDocument>.Filter.Eq("files_id", fileId));
-        fileCount.Should().Be(0);
-        chunkCount.Should().Be(0);
-    }
-
     private Task BackdateCompletionAsync(Guid fileId) =>
         _mongo.GetCollection<MongoUploadedFileDocument>()
               .UpdateOneAsync(x => x.FileId == fileId,
@@ -1121,7 +1121,7 @@ public abstract class MongoPersistenceIntegrationTests
               .UpdateOneAsync(x => x.FileId == fileId,
                               Builders<MongoUploadedFileDocument>.Update.Unset(x => x.CompletedAtUnixTimeMilliseconds));
 
-    private async Task<IsolatedMongoScope> CreateIsolatedMongoScopeAsync()
+    private async Task<IsolatedMongoScope> CreateIsolatedMongoScopeAsync(Action<MongoClientSettings>? configure = null, ILoggerProvider? logs = null, Boolean runStartup = true)
     {
         var options = new ShadowDropOptions
         {
@@ -1140,10 +1140,14 @@ public abstract class MongoPersistenceIntegrationTests
                 DatabaseName = $"shadowdrop_sweep_{Guid.NewGuid():N}"
             }
         };
-        var services = CreateMongoServiceProvider(options);
+        var services = CreateMongoServiceProvider(options, configure, logs);
         var mongo = services.GetRequiredService<IMongoHelper>();
         await mongo.Database.RunCommandAsync<BsonDocument>(new BsonDocument("ping", 1));
-        await services.GetRequiredService<IMongoConfiguratorRunner>().RunConfiguratorsAsync();
+        if (runStartup)
+        {
+            await services.GetRequiredService<IMongoConfiguratorRunner>().RunConfiguratorsAsync();
+        }
+
         return new IsolatedMongoScope(services, mongo);
     }
 
@@ -1154,50 +1158,6 @@ public abstract class MongoPersistenceIntegrationTests
         (await _mongo.GetCollection<MongoUploadedFileDocument>()
                      .Find(x => x.FileId == fileId)
                      .FirstOrDefaultAsync())?.CompletedAtUnixTimeMilliseconds;
-
-    private sealed class FailAfterStream : Stream
-    {
-        private readonly Byte[] _content;
-        private readonly Exception _failure;
-        private readonly Int32 _throwAfter;
-
-        private Int32 _position;
-
-        public FailAfterStream(Byte[] content,
-                               Int32 throwAfter,
-                               Exception failure)
-        {
-            _content = content;
-            _throwAfter = throwAfter;
-            _failure = failure;
-        }
-
-        public override Boolean CanRead => true;
-        public override Boolean CanSeek => false;
-        public override Boolean CanWrite => false;
-        public override Int64 Length => _content.Length;
-        public override Int64 Position { get => _position; set => throw new NotSupportedException(); }
-        public override void Flush() { }
-        public override Int32 Read(Byte[] buffer, Int32 offset, Int32 count) => throw new NotSupportedException();
-
-        public override async ValueTask<Int32> ReadAsync(Memory<Byte> buffer, CancellationToken cancellationToken = default)
-        {
-            await Task.Yield();
-            if (_position >= _throwAfter)
-            {
-                throw _failure;
-            }
-
-            var count = Math.Min(buffer.Length, Math.Min(_throwAfter - _position, _content.Length - _position));
-            _content.AsMemory(_position, count).CopyTo(buffer);
-            _position += count;
-            return count;
-        }
-
-        public override Int64 Seek(Int64 offset, SeekOrigin origin) => throw new NotSupportedException();
-        public override void SetLength(Int64 value) => throw new NotSupportedException();
-        public override void Write(Byte[] buffer, Int32 offset, Int32 count) => throw new NotSupportedException();
-    }
 
     private sealed class IsolatedMongoScope : IAsyncDisposable
     {
@@ -1229,7 +1189,9 @@ public abstract class MongoPersistenceIntegrationTests
         public ProviderMatrixApiFactory(MetadataProvider metadataProvider,
                                         BlobStorageProvider blobProvider,
                                         String connectionString,
-                                        String databaseName)
+                                        String databaseName,
+                                        String bucket = "shadowdrop_app_smoke_blobs",
+                                        Boolean uploads = false)
         {
             _rootDirectory = Path.Combine(Path.GetTempPath(), $"shadowdrop-app-smoke-{Guid.NewGuid():N}");
             Directory.CreateDirectory(_rootDirectory);
@@ -1237,10 +1199,15 @@ public abstract class MongoPersistenceIntegrationTests
             SetEnvironmentVariable("ShadowDrop__Metadata__LiteDbPath", Path.Combine(_rootDirectory, "metadata", "shadowdrop.db"));
             SetEnvironmentVariable("ShadowDrop__Storage__Provider", blobProvider.ToString());
             SetEnvironmentVariable("ShadowDrop__Storage__LocalRoot", Path.Combine(_rootDirectory, "blobs"));
-            SetEnvironmentVariable("ShadowDrop__Storage__GridFsBucketName", "shadowdrop_app_smoke_blobs");
+            SetEnvironmentVariable("ShadowDrop__Storage__GridFsBucketName", bucket);
             SetEnvironmentVariable("ShadowDrop__Mongo__ConnectionString", connectionString);
             SetEnvironmentVariable("ShadowDrop__Mongo__DatabaseName", databaseName);
-            SetEnvironmentVariable("ShadowDrop__ApiExposure__EnableAdminOperations", "false");
+            SetEnvironmentVariable("ShadowDrop__ApiExposure__EnableAdminOperations", uploads.ToString());
+            if (uploads)
+            {
+                SetEnvironmentVariable("SHADOWDROP_BOOTSTRAP_ADMIN_TOKEN", "test-bootstrap-token");
+            }
+
             SetEnvironmentVariable("ShadowDrop__ApiExposure__EnablePublicDownloads", "true");
         }
 
