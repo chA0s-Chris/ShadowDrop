@@ -874,6 +874,35 @@ public sealed class DownloadFileServiceTests
         capturedDecodedBytes.Should().OnlyContain(value => value == 0);
     }
 
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task DirectHttp_ShouldRejectTrailingDataOnAsyncOnlyStream(Boolean empty)
+    {
+        var id = Guid.NewGuid();
+        var payload = CreateDirectHttpPayload(id);
+        var record = CreateUploadedFileRecord(id, payload);
+        if (empty)
+        {
+            record = record with
+            {
+                PlaintextLength = 0,
+                EncryptedLength = 0,
+                ChunkCount = 0
+            };
+        }
+
+        async Task ReadAsync()
+        {
+            await using var encrypted = new GridFsReadStream(new MemoryStream(empty ? [1] : [.. payload.Ciphertext, 1]));
+            await using var stream = await CreateDirectHttpDecryptingStreamAsync(encrypted, record,
+                                                                                 Convert.FromBase64String(payload.KeyMaterialBase64), CancellationToken.None);
+            await stream.CopyToAsync(Stream.Null);
+        }
+
+        var read = ReadAsync;
+        await read.Should().ThrowAsync<EndOfStreamException>();
+    }
+
     private static async Task<Stream> CreateDirectHttpDecryptingStreamAsync(Stream encryptedContent,
                                                                             UploadedFileRecord uploadedFile,
                                                                             Byte[] shareSecret,
@@ -970,6 +999,9 @@ public sealed class DownloadFileServiceTests
 
     private sealed class MissingBlobStorage : IBlobStorage
     {
+        public Task<UploadCompensationResult> CompensateUploadAsync(String blobKey, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
         public Task<Boolean> DeleteIfExistsAsync(String blobKey, CancellationToken cancellationToken) => Task.FromResult(false);
 
         public Task<Stream> OpenReadAsync(String blobKey, CancellationToken cancellationToken) =>
@@ -987,6 +1019,9 @@ public sealed class DownloadFileServiceTests
         {
             _stream = stream;
         }
+
+        public Task<UploadCompensationResult> CompensateUploadAsync(String blobKey, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
 
         public Task<Boolean> DeleteIfExistsAsync(String blobKey, CancellationToken cancellationToken) => Task.FromResult(false);
 

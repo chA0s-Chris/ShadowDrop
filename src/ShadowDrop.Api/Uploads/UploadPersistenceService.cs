@@ -36,7 +36,8 @@ public sealed class UploadPersistenceService
 
         UploadBlobDescriptor? blob = null;
         var reservationClaimed = false;
-        var reservationCompleted = false;
+        var completing = false;
+        UploadedFileRecord record;
 
         try
         {
@@ -54,91 +55,124 @@ public sealed class UploadPersistenceService
                 throw new UploadValidationException("The encrypted content length does not match the declared metadata.");
             }
 
-            var record = new UploadedFileRecord(request.FileId,
-                                                blob.BlobKey,
-                                                request.OriginalFileName,
-                                                request.PlaintextLength,
-                                                request.EncryptedLength,
-                                                request.ContentType,
-                                                request.EncryptionFormatVersion,
-                                                request.AlgorithmId,
-                                                request.ChunkSize,
-                                                request.ChunkCount,
-                                                request.KdfSaltBase64,
-                                                request.PlaintextSha256,
-                                                authorizationContext.CredentialId);
+            record = new UploadedFileRecord(request.FileId,
+                                            blob.BlobKey,
+                                            request.OriginalFileName,
+                                            request.PlaintextLength,
+                                            request.EncryptedLength,
+                                            request.ContentType,
+                                            request.EncryptionFormatVersion,
+                                            request.AlgorithmId,
+                                            request.ChunkSize,
+                                            request.ChunkCount,
+                                            request.KdfSaltBase64,
+                                            request.PlaintextSha256,
+                                            authorizationContext.CredentialId);
 
-            reservationCompleted = await _metadataRepository.TryCompleteReservationAsync(record, cancellationToken);
-            if (!reservationCompleted)
+            cancellationToken.ThrowIfCancellationRequested();
+            // A thrown write may already have committed. Only an explicit rejection permits rollback.
+            completing = true;
+            if (!await _metadataRepository.TryCompleteReservationAsync(record, CancellationToken.None))
             {
+                completing = false;
                 throw new UploadValidationException("The file id is invalid or no longer available.");
             }
-
-            _logger.LogInformation(
-                "Upload completed. FileId: {FileId}; BlobKey: {BlobKey}; PlaintextLength: {PlaintextLength}; EncryptedLength: {EncryptedLength}; " +
-                "ChunkSize: {ChunkSize}; ChunkCount: {ChunkCount}; ContentType: {ContentType}",
-                record.FileId,
-                record.BlobKey,
-                record.PlaintextLength,
-                record.EncryptedLength,
-                record.ChunkSize,
-                record.ChunkCount,
-                record.ContentType);
-
-            return new UploadResult(record.FileId,
-                                    record.PlaintextLength,
-                                    record.EncryptedLength,
-                                    record.ChunkSize,
-                                    record.ChunkCount,
-                                    record.EncryptionFormatVersion,
-                                    record.AlgorithmId);
         }
         catch (Exception exception)
         {
-            switch (exception)
+            if (completing)
             {
-                case UploadValidationException:
-                    _logger.LogWarning(exception, "Upload rejected. FileId: {FileId}", request.FileId);
-                    break;
-                case UploadPayloadTooLargeException:
-                    _logger.LogWarning(exception, "Upload rejected because the payload exceeded the configured limit. FileId: {FileId}", request.FileId);
-                    break;
-                case OperationCanceledException:
-                    _logger.LogInformation(exception,
-                                           "Upload canceled. FileId: {FileId}; CancellationRequested: {CancellationRequested}",
-                                           request.FileId,
-                                           cancellationToken.IsCancellationRequested);
-                    break;
-                default:
-                    _logger.LogError(exception, "Upload failed unexpectedly. FileId: {FileId}", request.FileId);
-                    break;
+                UploadFailure.TryLog(() => _logger.LogError(exception,
+                                                            "Reservation completion uncertain. Preserving blob and claim pending verification. FileId: {FileId}; BlobKey: {BlobKey}",
+                                                            request.FileId, blob?.BlobKey));
+                throw;
             }
 
-            if (blob is not null)
-            {
-                try
-                {
-                    _ = await _blobStorage.DeleteIfExistsAsync(blob.BlobKey, CancellationToken.None);
-                }
-                catch
-                {
-                    // preserve the original upload failure while attempting deterministic cleanup
-                }
-            }
+            UploadFailure.TryLog(() => LogFailure(exception, request.FileId, cancellationToken));
 
-            if (reservationClaimed && !reservationCompleted)
+            if (reservationClaimed && UploadFailure.ShouldRetainClaim(exception))
             {
-                try
-                {
-                    await _metadataRepository.ReleaseClaimAsync(request.FileId, CancellationToken.None);
-                }
-                catch
-                {
-                    // preserve the original upload failure while attempting deterministic cleanup
-                }
+                UploadFailure.TryLog(() => _logger.LogWarning("Retaining upload claim until expiry. Retries with the same file ID will be rejected. FileId: {FileId}",
+                                                              request.FileId));
+            }
+            else if (reservationClaimed)
+            {
+                await RollBackAsync(request.FileId, blob);
             }
 
             throw;
+        }
+
+        _logger.LogInformation(
+            "Upload completed. FileId: {FileId}; BlobKey: {BlobKey}; PlaintextLength: {PlaintextLength}; EncryptedLength: {EncryptedLength}; " +
+            "ChunkSize: {ChunkSize}; ChunkCount: {ChunkCount}; ContentType: {ContentType}",
+            record.FileId,
+            record.BlobKey,
+            record.PlaintextLength,
+            record.EncryptedLength,
+            record.ChunkSize,
+            record.ChunkCount,
+            record.ContentType);
+
+        return new UploadResult(record.FileId,
+                                record.PlaintextLength,
+                                record.EncryptedLength,
+                                record.ChunkSize,
+                                record.ChunkCount,
+                                record.EncryptionFormatVersion,
+                                record.AlgorithmId);
+    }
+
+    private void LogFailure(Exception exception, Guid fileId, CancellationToken cancellationToken)
+    {
+        switch (exception)
+        {
+            case UploadValidationException:
+                _logger.LogWarning(exception, "Upload rejected. FileId: {FileId}", fileId);
+                break;
+            case UploadPayloadTooLargeException:
+                _logger.LogWarning(exception, "Upload rejected because the payload exceeded the configured limit. FileId: {FileId}", fileId);
+                break;
+            case OperationCanceledException:
+                _logger.LogInformation(exception,
+                                       "Upload canceled. FileId: {FileId}; CancellationRequested: {CancellationRequested}",
+                                       fileId,
+                                       cancellationToken.IsCancellationRequested);
+                break;
+            default:
+                _logger.LogError(exception, "Upload failed unexpectedly. FileId: {FileId}", fileId);
+                break;
+        }
+    }
+
+    private async Task RollBackAsync(Guid fileId, UploadBlobDescriptor? blob)
+    {
+        if (blob is not null)
+        {
+            try
+            {
+                if (await _blobStorage.CompensateUploadAsync(blob.BlobKey, CancellationToken.None) != UploadCompensationResult.Confirmed)
+                {
+                    UploadFailure.TryLog(() => _logger.LogError("Upload cleanup uncertain. Retaining claim for possible orphan. FileId: {FileId}; BlobKey: {BlobKey}", fileId,
+                                                                blob.BlobKey));
+                    return;
+                }
+            }
+            catch (Exception exception)
+            {
+                UploadFailure.TryLog(() => _logger.LogError(exception, "Upload cleanup failed. Retaining claim for possible orphan. FileId: {FileId}; BlobKey: {BlobKey}", fileId,
+                                                            blob.BlobKey));
+                return;
+            }
+        }
+
+        try
+        {
+            await _metadataRepository.ReleaseClaimAsync(fileId, CancellationToken.None);
+        }
+        catch (Exception exception)
+        {
+            UploadFailure.TryLog(() => _logger.LogError(exception, "Upload claim release uncertain. FileId: {FileId}; BlobKey: {BlobKey}", fileId, blob?.BlobKey));
         }
     }
 }

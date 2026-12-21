@@ -26,11 +26,18 @@
   ],
   "packageRules": [
     {
-      "description": "Keep the minimum-version compatibility image on MongoDB 5.0 patches",
+      "groupName": "Chaos.Mongo",
+      "matchPackageNames": [
+        "Chaos.Mongo",
+        "Chaos.Mongo.GridFS"
+      ]
+    },
+    {
+      "description": "Keep the minimum-version compatibility image on MongoDB 7.0 patches",
       "matchDepNames": [
-        "mongo-5"
+        "mongo-7"
       ],
-      "allowedVersions": "/^5\\.0\\./"
+      "allowedVersions": "/^7\\.0\\./"
     },
     {
       "description": "Keep RustFS integration tests on plain beta releases",

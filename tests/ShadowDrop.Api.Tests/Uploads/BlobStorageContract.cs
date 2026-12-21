@@ -30,6 +30,8 @@ internal static class BlobStorageContract
 
         (await storage.DeleteIfExistsAsync(descriptor.BlobKey, CancellationToken.None)).Should().BeTrue();
         (await storage.DeleteIfExistsAsync(descriptor.BlobKey, CancellationToken.None)).Should().BeFalse();
+        (await storage.CompensateUploadAsync(descriptor.BlobKey, CancellationToken.None)).Should().Be(
+            storage is MongoGridFsBlobStorage ? UploadCompensationResult.Uncertain : UploadCompensationResult.Confirmed);
         var openMissing = async () => await storage.OpenReadAsync(descriptor.BlobKey, CancellationToken.None);
         await openMissing.Should().ThrowAsync<FileNotFoundException>();
 
@@ -42,6 +44,6 @@ internal static class BlobStorageContract
             (await empty.ReadAsync(new Byte[1])).Should().Be(0);
         }
 
-        (await storage.DeleteIfExistsAsync(emptyDescriptor.BlobKey, CancellationToken.None)).Should().BeTrue();
+        (await storage.CompensateUploadAsync(emptyDescriptor.BlobKey, CancellationToken.None)).Should().Be(UploadCompensationResult.Confirmed);
     }
 }

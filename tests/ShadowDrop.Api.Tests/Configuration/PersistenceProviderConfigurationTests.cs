@@ -3,9 +3,13 @@
 namespace ShadowDrop.Tests.Configuration;
 
 using Chaos.Mongo;
+using Chaos.Mongo.Configuration;
+using Chaos.Mongo.GridFS;
 using FluentAssertions;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using MongoDB.Bson;
 using NUnit.Framework;
 using Serilog;
 using ShadowDrop.Api.CompositionRoot;
@@ -86,6 +90,12 @@ public sealed class PersistenceProviderConfigurationTests
         }
 
         builder.Services.Any(x => x.ServiceType == typeof(IMongoHelper)).Should().Be(expectsMongo);
+        var gridFs = blobProvider == BlobStorageProvider.MongoGridFs;
+        builder.Services.Any(x => x.ServiceType == typeof(IGridFSBucketProvider)).Should().Be(gridFs);
+        builder.Services.Any(x => x.ServiceType == typeof(IGridFSBucket<BsonDocument, Guid>)).Should().Be(gridFs);
+        using var services = builder.Services.BuildServiceProvider();
+        services.GetServices<IMongoConfigurator>().Any(x => x.GetType().Assembly == typeof(IGridFSBucketProvider).Assembly)
+                .Should().Be(gridFs);
         var expectedProbeCount = (expectsMongo ? 1 : 0)
                                  + (metadataProvider == MetadataProvider.LiteDb ? 1 : 0)
                                  + (blobProvider is BlobStorageProvider.FileSystem or BlobStorageProvider.S3 ? 1 : 0);

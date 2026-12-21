@@ -166,22 +166,288 @@ public sealed class UploadPersistenceServiceTests
     }
 
     [Test]
-    public async Task PersistAsync_ShouldDeleteBlob_WhenMetadataPersistenceFails()
+    public async Task LiteDbRelease_ShouldRemoveExpiredClaim()
     {
         await using var fixture = new UploadPersistenceFixture();
-        await using var content = CreateCiphertextStream();
         var options = fixture.CreateOptions();
-        var blobStorage = new LocalBlobStorage(options, NullLogger<LocalBlobStorage>.Instance);
-        var repository = new ThrowingMetadataRepository();
-        var sut = new UploadPersistenceService(blobStorage, repository, NullLogger<UploadPersistenceService>.Instance);
+        using var repository = new LiteDbUploadedFileMetadataRepository(options, NullLogger<LiteDbUploadedFileMetadataRepository>.Instance);
+        var id = await repository.ReserveFileIdAsync(CancellationToken.None);
+        (await repository.TryClaimReservationAsync(id, CancellationToken.None)).Should().BeTrue();
+        ExpireReservation(options.Metadata.LiteDbPath, id);
+        await repository.ReleaseClaimAsync(id, CancellationToken.None);
+        using var database = new LiteDatabase(options.Metadata.LiteDbPath);
+        ((Object?)database.GetCollection("uploaded_files").FindById(id)).Should().BeNull();
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task PersistAsync_ShouldPreserveBlob_WhenCompletionThrows(Boolean committed)
+    {
+        var error = new IOException("Completion reply lost");
+        var store = new PersistenceDouble
+        {
+            Commit = committed,
+            CompletionError = error
+        };
+        var logger = new FakeLogger<UploadPersistenceService>();
+        var sut = new UploadPersistenceService(store, store, logger);
         var request = CreateRequest(Guid.NewGuid());
 
-        // The assertion below awaits the delegate before the content stream is disposed.
-        // ReSharper disable once AccessToDisposedClosure
-        Func<Task> act = async () => await sut.PersistAsync(request, content, CancellationToken.None);
+        var act = () => sut.PersistAsync(request, CreateCiphertextStream(), CancellationToken.None);
+        (await act.Should().ThrowAsync<IOException>()).Which.Should().BeSameAs(error);
+        store.Events.Should().Equal("saved", "completion");
+        store.HasBlob.Should().BeTrue();
+        (store.Record is not null).Should().Be(committed);
+        logger.Collector.GetSnapshot().Should().Contain(entry => entry.Level == LogLevel.Error && entry.Exception == error
+                                                                                               && entry.Message.Contains(request.FileId.ToString()) &&
+                                                                                               entry.Message.Contains(store.Key));
+    }
 
-        await act.Should().ThrowAsync<InvalidOperationException>();
-        Directory.EnumerateFiles(options.Storage.LocalRoot, "*", SearchOption.AllDirectories).Should().BeEmpty();
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task PersistAsync_ShouldOnlyCompensateCancellationBeforeCompletion(Boolean cancelBefore)
+    {
+        using var cancellation = new CancellationTokenSource();
+        var store = new PersistenceDouble();
+        if (cancelBefore)
+        {
+            store.AfterSave = cancellation.Cancel;
+        }
+        else
+        {
+            store.OnCompletion = cancellation.Cancel;
+        }
+
+        var sut = new UploadPersistenceService(store, store, NullLogger<UploadPersistenceService>.Instance);
+        var token = cancellation.Token;
+        var act = () => sut.PersistAsync(CreateRequest(Guid.NewGuid()), CreateCiphertextStream(), token);
+        if (cancelBefore)
+        {
+            var pending = new TaskCompletionSource<UploadCompensationResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            store.Compensation = pending.Task;
+            var upload = act();
+            store.Events.Should().Equal("saved", "compensating");
+            pending.SetResult(UploadCompensationResult.Confirmed);
+            Func<Task> wait = () => upload;
+            await wait.Should().ThrowAsync<OperationCanceledException>();
+            store.Events.Should().Equal("saved", "compensating", "compensated", "release");
+            store.HasBlob.Should().BeFalse();
+        }
+        else
+        {
+            await act();
+            store.Events.Should().Equal("saved", "completion");
+            store.Record.Should().NotBeNull();
+            store.HasBlob.Should().BeTrue();
+        }
+
+        store.Tokens.Should().OnlyContain(value => value == CancellationToken.None);
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task PersistAsync_ShouldWarnOnlyWhenGridFsCancellationRetainsClaim(Boolean delivered)
+    {
+        using var cancellation = new CancellationTokenSource();
+        Action cancel = cancellation.Cancel;
+        var bucket = new TestGridFsBucket
+        {
+            Upload = async (source, token) =>
+            {
+                if (delivered)
+                {
+                    (await source.ReadAsync(new Byte[1], token)).Should().Be(1);
+                }
+
+                cancel();
+                await source.CopyToAsync(Stream.Null, token);
+                throw new InvalidOperationException("The wrapper missed cancellation.");
+            }
+        };
+        var storage = new MongoGridFsBlobStorage(bucket, NullLogger<MongoGridFsBlobStorage>.Instance);
+        var store = new PersistenceDouble();
+        var logger = new FakeLogger<UploadPersistenceService>();
+        var sut = new UploadPersistenceService(storage, store, logger);
+        var request = CreateRequest(Guid.NewGuid());
+        var requestToken = cancellation.Token;
+        var act = () => sut.PersistAsync(request, CreateCiphertextStream(), requestToken);
+
+        (await act.Should().ThrowAsync<OperationCanceledException>()).Which.CancellationToken.Should().Be(requestToken);
+        store.Released.Should().Be(!delivered);
+        var warnings = logger.Collector.GetSnapshot().Where(entry => entry.Level == LogLevel.Warning).ToArray();
+        if (delivered)
+        {
+            var warning = warnings.Should().ContainSingle().Which;
+            warning.StructuredState.Should().Contain(pair => pair.Key == "FileId" && pair.Value == request.FileId.ToString());
+            warning.Message.Should().Contain("Retaining upload claim until expiry").And.Contain("Retries with the same file ID will be rejected");
+        }
+        else
+        {
+            warnings.Should().BeEmpty();
+        }
+    }
+
+    [Test]
+    public async Task PersistAsync_ShouldRetainClaimAfterGridFsWriteError_WhenFailureLoggingThrows()
+    {
+        var store = new PersistenceDouble();
+        var error = new IOException("GridFS write failed");
+        var bucket = new TestGridFsBucket
+        {
+            Upload = async (source, token) =>
+            {
+                (await source.ReadAsync(new Byte[1], token)).Should().Be(1);
+                throw error;
+            }
+        };
+        var storage = new MongoGridFsBlobStorage(bucket, ThrowingLogger<MongoGridFsBlobStorage>());
+        var sut = new UploadPersistenceService(storage, store, ThrowingLogger<UploadPersistenceService>());
+        var act = () => sut.PersistAsync(CreateRequest(Guid.NewGuid()), CreateCiphertextStream(), CancellationToken.None);
+
+        (await act.Should().ThrowAsync<IOException>()).Which.Should().BeSameAs(error);
+        UploadFailure.ShouldRetainClaim(error).Should().BeTrue();
+        store.Events.Should().BeEmpty();
+    }
+
+    [Test]
+    public async Task PersistAsync_ShouldRetainClaimAfterLocalCleanupError_WhenFailureLoggingThrows()
+    {
+        await using var fixture = new UploadPersistenceFixture();
+        var store = new PersistenceDouble();
+        var storage = new LocalBlobStorage(fixture.CreateOptions(), ThrowingLogger<LocalBlobStorage>(), _ => throw new IOException("delete failed"), Directory.Delete);
+        var sut = new UploadPersistenceService(storage, store, ThrowingLogger<UploadPersistenceService>());
+        var act = () => sut.PersistAsync(CreateRequest(Guid.NewGuid()), new CancelingStream(CreateCiphertext()), CancellationToken.None);
+
+        var failure = (await act.Should().ThrowAsync<OperationCanceledException>()).Which;
+        failure.Message.Should().Be("Simulated interrupted request body.");
+        UploadFailure.ShouldRetainClaim(failure).Should().BeTrue();
+        store.Events.Should().BeEmpty();
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task PersistAsync_ShouldPreserveRejectionAndAttemptCleanup_WhenFailureLoggingThrows(Boolean deleteFails)
+    {
+        var store = new PersistenceDouble
+        {
+            Commit = false,
+            ReleaseError = new IOException("release failed")
+        };
+        if (deleteFails)
+        {
+            store.Compensation = Task.FromException<UploadCompensationResult>(new TimeoutException());
+        }
+
+        var sut = new UploadPersistenceService(store, store, ThrowingLogger<UploadPersistenceService>());
+        var act = () => sut.PersistAsync(CreateRequest(Guid.NewGuid()), CreateCiphertextStream(), CancellationToken.None);
+        await act.Should().ThrowAsync<UploadValidationException>();
+        if (deleteFails)
+        {
+            store.Events.Should().Equal("saved", "completion", "compensating");
+        }
+        else
+        {
+            store.Events.Should().Equal("saved", "completion", "compensating", "compensated", "release");
+        }
+    }
+
+    [Test]
+    public async Task PersistAsync_ShouldPreserveCompletionException_WhenFailureLoggingThrows()
+    {
+        var error = new TimeoutException();
+        var store = new PersistenceDouble
+        {
+            CompletionError = error
+        };
+        var sut = new UploadPersistenceService(store, store, ThrowingLogger<UploadPersistenceService>());
+        var act = () => sut.PersistAsync(CreateRequest(Guid.NewGuid()), CreateCiphertextStream(), CancellationToken.None);
+        (await act.Should().ThrowAsync<TimeoutException>()).Which.Should().BeSameAs(error);
+        store.Events.Should().Equal("saved", "completion");
+    }
+
+    [Test]
+    public async Task PersistAsync_ShouldNeverRollBackAfterCompletion_WhenSuccessLoggingFails()
+    {
+        var store = new PersistenceDouble();
+        var logger = new FakeLogger<UploadPersistenceService>(message =>
+        {
+            if (message.Contains("Upload completed"))
+            {
+                throw new IOException($"Log failure for {message}");
+            }
+        });
+        var sut = new UploadPersistenceService(store, store, logger);
+        var act = () => sut.PersistAsync(CreateRequest(Guid.NewGuid()), CreateCiphertextStream(), CancellationToken.None);
+        await act.Should().ThrowAsync<IOException>().WithMessage("Log failure for *Upload completed*");
+        store.Events.Should().Equal("saved", "completion");
+        store.Record.Should().NotBeNull();
+        store.HasBlob.Should().BeTrue();
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task PersistAsync_ShouldPreserveRejection_WhenReleaseFails(Boolean released)
+    {
+        var error = new IOException("Release error");
+        var store = new PersistenceDouble
+        {
+            Commit = false,
+            ReleaseError = error,
+            ReleaseBeforeFailure = released
+        };
+        var logger = new FakeLogger<UploadPersistenceService>();
+        var sut = new UploadPersistenceService(store, store, logger);
+        var request = CreateRequest(Guid.NewGuid());
+
+        var act = () => sut.PersistAsync(request, CreateCiphertextStream(), CancellationToken.None);
+        await act.Should().ThrowAsync<UploadValidationException>();
+        store.Events.Should().Equal("saved", "completion", "compensating", "compensated", "release");
+        store.Released.Should().Be(released);
+        logger.Collector.GetSnapshot().Should().Contain(entry => entry.Level == LogLevel.Error && entry.Exception == error
+                                                                                               && entry.Message.Contains(request.FileId.ToString()) &&
+                                                                                               entry.Message.Contains("uncertain"));
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task PersistAsync_ShouldRetainClaim_WhenCompensationIsUnconfirmed(Boolean timedOut)
+    {
+        var error = new TimeoutException();
+        var store = new PersistenceDouble
+        {
+            Commit = false,
+            Compensation = timedOut ? Task.FromException<UploadCompensationResult>(error) : Task.FromResult(UploadCompensationResult.Uncertain)
+        };
+        var logger = new FakeLogger<UploadPersistenceService>();
+        var sut = new UploadPersistenceService(store, store, logger);
+        var request = CreateRequest(Guid.NewGuid());
+
+        var act = () => sut.PersistAsync(request, CreateCiphertextStream(), CancellationToken.None);
+        var rejection = (await act.Should().ThrowAsync<UploadValidationException>()).Which;
+        store.Events.Should().NotContain("release");
+        var entries = logger.Collector.GetSnapshot();
+        entries.Should().Contain(entry => entry.Exception == rejection);
+        entries.Should().Contain(entry => entry.Level == LogLevel.Error && entry.Message.Contains(store.Key)
+                                                                        && entry.Message.Contains(request.FileId.ToString()) && (!timedOut || entry.Exception == error));
+    }
+
+    [Test]
+    public async Task LocalStorage_ShouldPropagateRemovalErrors_ButIgnorePruningFailures()
+    {
+        await using var fixture = new UploadPersistenceFixture();
+        var options = fixture.CreateOptions();
+        var logger = new FakeLogger<LocalBlobStorage>();
+        var storage = new LocalBlobStorage(options, logger, File.Delete, _ => throw new IOException("prune"));
+        var denied = new LocalBlobStorage(options, logger, _ => throw new UnauthorizedAccessException(), Directory.Delete);
+        var id = Guid.NewGuid();
+        var descriptor = await storage.SaveAsync(id, CreateCiphertextStream(), CancellationToken.None);
+        var duplicate = () => storage.SaveAsync(id, CreateCiphertextStream(), CancellationToken.None);
+        await duplicate.Should().ThrowAsync<IOException>();
+        var compensate = () => denied.CompensateUploadAsync(descriptor.BlobKey, CancellationToken.None);
+        await compensate.Should().ThrowAsync<UnauthorizedAccessException>();
+        (await storage.DeleteIfExistsAsync(descriptor.BlobKey, CancellationToken.None)).Should().BeTrue();
+        logger.Collector.GetSnapshot().Should().Contain(e => e.Level == LogLevel.Warning && e.Exception is IOException);
+        (await storage.DeleteIfExistsAsync(descriptor.BlobKey, CancellationToken.None)).Should().BeFalse();
     }
 
     [Test]
@@ -339,6 +605,8 @@ public sealed class UploadPersistenceServiceTests
         }
     }
 
+    private static ILogger<T> ThrowingLogger<T>() => new FakeLogger<T>(_ => throw new InvalidOperationException("log failure"));
+
     private static Byte[] CreateCiphertext() => Enumerable.Range(0, 256).Select(value => (Byte)value).ToArray();
 
     private static Stream CreateCiphertextStream() => new MemoryStream(CreateCiphertext(), false);
@@ -473,6 +741,9 @@ public sealed class UploadPersistenceServiceTests
         public Int32 SaveCallCount { get; private set; }
         public TaskCompletionSource SaveStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+        public Task<UploadCompensationResult> CompensateUploadAsync(String blobKey, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
         public Task<Boolean> DeleteIfExistsAsync(String blobKey, CancellationToken cancellationToken) => Task.FromResult(false);
 
         public Task<Stream> OpenReadAsync(String blobKey, CancellationToken cancellationToken) => throw new NotSupportedException();
@@ -505,22 +776,72 @@ public sealed class UploadPersistenceServiceTests
         }
     }
 
-    private sealed class ThrowingMetadataRepository : IUploadedFileMetadataRepository
+    private sealed class PersistenceDouble : IUploadedFileMetadataRepository, IBlobStorage
     {
+        public Action? AfterSave { get; set; }
+        public Boolean Commit { get; init; } = true;
+        public Task<UploadCompensationResult> Compensation { get; set; } = Task.FromResult(UploadCompensationResult.Confirmed);
+        public Exception? CompletionError { get; init; }
+        public List<String> Events { get; } = [];
+        public Boolean HasBlob { get; private set; }
+        public String Key => "test-blob";
+        public Action? OnCompletion { get; set; }
+        public UploadedFileRecord? Record { get; private set; }
+        public Boolean ReleaseBeforeFailure { get; init; }
+        public Exception? ReleaseError { get; init; }
+        public Boolean Released { get; private set; }
+        public List<CancellationToken> Tokens { get; } = [];
+
+        public async Task<UploadCompensationResult> CompensateUploadAsync(String blobKey, CancellationToken cancellationToken)
+        {
+            Tokens.Add(cancellationToken);
+            Events.Add("compensating");
+            var result = await Compensation;
+            HasBlob = result != UploadCompensationResult.Confirmed;
+            Events.Add("compensated");
+            return result;
+        }
+
+        public Task<Boolean> DeleteIfExistsAsync(String blobKey, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<Stream> OpenReadAsync(String blobKey, CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public Task<UploadBlobDescriptor> SaveAsync(Guid fileId, Stream encryptedContent, CancellationToken cancellationToken)
+        {
+            Events.Add("saved");
+            HasBlob = true;
+            AfterSave?.Invoke();
+            return Task.FromResult(new UploadBlobDescriptor(Key, encryptedContent.Length));
+        }
+
         public Task<Int32> GetActivePendingReservationCountAsync(CancellationToken cancellationToken) => throw new NotSupportedException();
-
-        public Task<UploadedFileRecord?> GetAsync(Guid fileId, CancellationToken cancellationToken) => Task.FromResult<UploadedFileRecord?>(null);
-
+        public Task<UploadedFileRecord?> GetAsync(Guid fileId, CancellationToken cancellationToken) => Task.FromResult(Record);
         public Task<UploadedFileStorageStats> GetStorageStatsAsync(CancellationToken cancellationToken) => throw new NotSupportedException();
 
-        public Task ReleaseClaimAsync(Guid fileId, CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task ReleaseClaimAsync(Guid fileId, CancellationToken cancellationToken)
+        {
+            Events.Add("release");
+            Tokens.Add(cancellationToken);
+            if (ReleaseError is not null)
+            {
+                Released = ReleaseBeforeFailure;
+                throw ReleaseError;
+            }
+
+            Released = true;
+            return Task.CompletedTask;
+        }
 
         public Task<Guid> ReserveFileIdAsync(CancellationToken cancellationToken) => Task.FromResult(Guid.NewGuid());
-
         public Task<Boolean> TryClaimReservationAsync(Guid fileId, CancellationToken cancellationToken) => Task.FromResult(true);
 
-        public Task<Boolean> TryCompleteReservationAsync(UploadedFileRecord record, CancellationToken cancellationToken) =>
-            throw new InvalidOperationException("Simulated metadata write failure.");
+        public Task<Boolean> TryCompleteReservationAsync(UploadedFileRecord record, CancellationToken cancellationToken)
+        {
+            Tokens.Add(cancellationToken);
+            Events.Add("completion");
+            OnCompletion?.Invoke();
+            Record = Commit ? record : null;
+            return CompletionError is null ? Task.FromResult(Commit) : throw CompletionError;
+        }
     }
 
     private sealed class UploadPersistenceFixture : IAsyncDisposable

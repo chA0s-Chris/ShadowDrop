@@ -8,6 +8,8 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Testing;
 using NUnit.Framework;
 using Serilog.Core;
 using Serilog.Events;
@@ -19,6 +21,7 @@ using ShadowDrop.Api.Uploads;
 using ShadowDrop.Cli.Downloads;
 using ShadowDrop.Contracts;
 using ShadowDrop.Crypto;
+using ShadowDrop.Tests.Uploads;
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
@@ -697,6 +700,70 @@ public sealed class ApiWalkingSkeletonTests
         var response = await client.PostAsync("/api/admin/shares/cleanup", null);
 
         response.StatusCode.Should().Be(HttpStatusCode.NotFound);
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task UploadRoute_ShouldRejectReuseWhenFilesystemCleanupFails(Boolean duringSave)
+    {
+        await using var fixture = new TestApiFactory();
+        var options = new ShadowDropOptions
+        {
+            Storage = new StorageOptions
+            {
+                LocalRoot = fixture.LocalStorageRoot
+            }
+        };
+        var localLogs = new FakeLogger<LocalBlobStorage>();
+        var serviceLogs = new FakeLogger<UploadPersistenceService>();
+        var failure = new IOException("source failure");
+        var denied = new UnauthorizedAccessException("removal denied");
+        var timeout = new TimeoutException("delete reply lost");
+        var local = new LocalBlobStorage(options, localLogs, _ => throw denied, Directory.Delete);
+        var pending = new TaskCompletionSource<UploadCompensationResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var dispatched = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var storage = new InterceptingBlobStorage(local)
+        {
+            Compensation = _ =>
+            {
+                dispatched.SetResult();
+                return pending.Task;
+            }
+        };
+        await using var app = fixture.WithWebHostBuilder(builder => builder.ConfigureServices(services => services.AddSingleton<IBlobStorage>(storage)));
+        using var client = app.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", fixture.BootstrapToken);
+        var id = await ReserveFileIdAsync(client, fixture.BootstrapToken);
+        var service = new UploadPersistenceService(storage, app.Services.GetRequiredService<IUploadedFileMetadataRepository>(), serviceLogs);
+        var request = new UploadPersistenceRequest(id, "file.bin", 128, 160, null, "v1", "aes", 64, 2, "salt", null);
+        var upload = service.PersistAsync(request, duringSave ? new BrokenUpload(failure) : new MemoryStream([1]), CancellationToken.None);
+        Func<Task> wait = () => upload;
+        if (duringSave)
+        {
+            (await wait.Should().ThrowAsync<IOException>()).Which.Should().BeSameAs(failure);
+            localLogs.Collector.GetSnapshot().Should().Contain(entry => entry.Exception == denied && entry.Level == LogLevel.Error
+                                                                                                  && entry.Message.Contains(id.ToString()) &&
+                                                                                                  entry.Message.Contains(id.ToString("N")));
+        }
+        else
+        {
+            await dispatched.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            using var concurrent = await client.PostAsync("/api/uploads", CreateUploadForReservation(id));
+            concurrent.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+            storage.SaveCount.Should().Be(1);
+            pending.SetException(timeout);
+            var rejection = (await wait.Should().ThrowAsync<UploadValidationException>()).Which;
+            serviceLogs.Collector.GetSnapshot().Should().Contain(entry => entry.Exception == rejection)
+                       .And.Contain(entry => entry.Exception == timeout && entry.Level == LogLevel.Error);
+        }
+
+        using var retry = await client.PostAsync("/api/uploads", CreateUploadForReservation(id));
+        retry.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        storage.SaveCount.Should().Be(1);
+        var fresh = await ReserveFileIdAsync(client, fixture.BootstrapToken);
+        using var next = await client.PostAsync("/api/uploads", CreateUploadForReservation(fresh));
+        next.StatusCode.Should().Be(HttpStatusCode.Created);
+        storage.SaveCount.Should().Be(2);
     }
 
     [Test]
@@ -2410,9 +2477,9 @@ public sealed class ApiWalkingSkeletonTests
 
     private static Byte[] CreateCiphertext() => Enumerable.Range(0, 160).Select(value => (Byte)value).ToArray();
 
-    private static DirectHttpPayload CreateDirectHttpPayload(Guid fileId)
+    internal static DirectHttpPayload CreateDirectHttpPayload(Guid fileId, Int32 length = 128, Int32 chunkSize = 64)
     {
-        var plaintext = Enumerable.Range(0, 128).Select(value => (Byte)(255 - value)).ToArray();
+        var plaintext = Enumerable.Range(0, length).Select(value => (Byte)(255 - (value % 251))).ToArray();
         var keyMaterial = Enumerable.Range(1, 32).Select(value => (Byte)value).ToArray();
         var wrongKeyMaterial = Enumerable.Range(65, 32).Select(value => (Byte)value).ToArray();
         var kdfSalt = Enumerable.Range(129, 32).Select(value => (Byte)value).ToArray();
@@ -2420,8 +2487,7 @@ public sealed class ApiWalkingSkeletonTests
         var context = new FileEncryptionContext(fileId, kdfSalt);
         using var contentKey = ChunkEncryptionService.DeriveContentKey(shareSecret, context);
         using var ciphertext = new MemoryStream();
-        const Int32 chunkSize = 64;
-        var chunkCount = plaintext.LongLength / chunkSize;
+        var chunkCount = (plaintext.LongLength + chunkSize - 1) / chunkSize;
 
         for (var chunkIndex = 0L; chunkIndex < chunkCount; chunkIndex++)
         {
@@ -2472,6 +2538,9 @@ public sealed class ApiWalkingSkeletonTests
             plaintextSha256 ?? new String('a', 64));
     }
 
+    internal static MultipartFormDataContent CreateUploadForReservation(Guid id) =>
+        CreateValidUploadContent(CreateValidMetadataPayload(id));
+
     private static MultipartFormDataContent CreateValidUploadContent(UploadMetadataPayload? metadata = null,
                                                                      Byte[]? ciphertext = null,
                                                                      String metadataContentType = "application/json",
@@ -2495,6 +2564,18 @@ public sealed class ApiWalkingSkeletonTests
         }
 
         return content;
+    }
+
+    private sealed class BrokenUpload : MemoryStream
+    {
+        private readonly Exception _failure;
+        public BrokenUpload(Exception failure) => _failure = failure;
+
+        public override async Task CopyToAsync(Stream destination, Int32 bufferSize, CancellationToken cancellationToken)
+        {
+            await destination.WriteAsync(new Byte[1], cancellationToken);
+            throw _failure;
+        }
     }
 
     private sealed class AdminTokenCredentialDocument
@@ -2791,7 +2872,7 @@ public sealed class ApiWalkingSkeletonTests
         String KdfSaltBase64,
         Byte[] Plaintext);
 
-    private sealed record DirectHttpPayload(
+    internal sealed record DirectHttpPayload(
         Byte[] Ciphertext,
         Byte[] Plaintext,
         Int32 ChunkSize,

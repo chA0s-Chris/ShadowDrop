@@ -405,17 +405,139 @@ or host failure can interrupt cleanup. Configure an S3 lifecycle rule to abort
 incomplete multipart uploads after an operationally appropriate interval so
 abandoned parts cannot accumulate indefinitely.
 
-MongoDB 5.0 is the initial minimum supported server version. Both standalone
-servers and replica sets are supported; the implementation does not depend on
-transactions. Sharded clusters have not been validated and are not supported
-by this initial release. Re-evaluate the minimum server version whenever
-Chaos.Mongo or MongoDB.Driver is upgraded.
+### MongoDB upgrade and GridFS rollout
 
-When either MongoDB provider is selected, startup verifies connectivity and
-creates the required collections/indexes before accepting traffic. Startup
-fails if MongoDB is unavailable or initialization fails. A purely local
-configuration does not create a MongoDB client and does not require MongoDB
-settings.
+**Upgrade MongoDB to at least 7.0 before deploying this ShadowDrop version.**
+This applies when either metadata or blobs use MongoDB, including LiteDB with
+GridFS. Standalone servers and replica sets are supported. Uploads require no
+transactions. Sharded clusters remain unsupported. A purely local deployment
+needs no MongoDB settings. Keep the existing database and bucket names so
+stored keys and links continue to work without rewriting blobs.
+
+Back up and verify restore before changing server versions. Follow the
+instructions for your topology, including the feature compatibility version
+(FCV) checks on each hop.
+
+1. From 5.0 with FCV 5.0, upgrade through 6.0 using MongoDB's archived
+   [standalone](https://github.com/mongodb/docs/blob/v6.0/source/release-notes/6.0-upgrade-standalone.txt)
+   or [replica set](https://github.com/mongodb/docs/blob/v6.0/source/release-notes/6.0-upgrade-replica-set.txt)
+   procedure. Validate the deployment and set FCV to 6.0 before continuing.
+2. Upgrade to 7.0 using the [standalone](https://www.mongodb.com/docs/v7.0/release-notes/7.0-upgrade-standalone/)
+   or [replica set](https://www.mongodb.com/docs/v7.0/release-notes/7.0-upgrade-replica-set/)
+   procedure. After validating all members and allowing time to observe the new
+   binaries, run `db.adminCommand({ setFeatureCompatibilityVersion: "7.0", confirm: true })`
+   on the standalone or primary. [Enabling FCV 7.0](https://www.mongodb.com/docs/v7.0/reference/command/setfeaturecompatibilityversion/)
+   permits incompatible persisted features. Reverting the application image
+   cannot reverse this change. MongoDB 7.0 binary downgrades require support.
+
+#### Before starting the upgraded API with GridFS
+
+These bucket checks and the pre-traffic upload test apply only to
+`Storage:Provider=MongoGridFs`, with either metadata provider.
+
+Use acknowledged writes for GridFS uploads and deletes. A connection with
+`w=0` can pass a ping but cannot perform these operations. Allow enough time
+for clean shutdown. Request cancellation interrupts source reads, but an
+in-progress batch, finalization, reservation completion or dispatched deletion
+can continue. Driver and connection timeout settings govern those calls.
+A disconnected client puts no upper bound on the wait. Terminating the
+process can interrupt cleanup.
+
+Pause writers to populated buckets before **startup**, when the configurators
+may attempt to build a unique index. In the configured database, substitute
+`Storage:GridFsBucketName` for the default below. Inspect both collections
+and check for duplicate chunk numbers.
+
+```javascript
+const bucket = "shadowdrop_blobs"
+const files = db.getCollection(bucket + ".files")
+const chunks = db.getCollection(bucket + ".chunks")
+files.getIndexes()
+chunks.getIndexes()
+chunks.aggregate([
+  { $group: { _id: { files_id: "$files_id", n: "$n" }, count: { $sum: 1 } } },
+  { $match: { count: { $gt: 1 } } }
+], { allowDiskUse: true }).forEach(printjson)
+```
+
+**Halt rollout on any duplicate or incomplete check.** Record the affected
+`files_id` and `n` pairs and preserve every document for investigation.
+Keep writers paused for index repair after a clean check.
+
+- The application role needs normal data access plus `find` and `listIndexes`
+  on both bucket collections and `createIndex` for missing indexes. Database
+  `readWrite` covers startup and the upload check. Startup still requests
+  `createIndex` on `uploaded_files`, `shares`, `share_operation_claims` and
+  `upload_credentials` whenever MongoDB is enabled, even with LiteDB metadata.
+- Startup creates missing bucket indexes on fresh and populated buckets.
+  For roles without bucket index creation privileges, have an administrator
+  pre-provision `files.createIndex({ filename: 1, uploadDate: 1 }, { collation: { locale: "simple" } })` and
+  `chunks.createIndex({ files_id: 1, n: 1 }, { unique: true, collation: { locale: "simple" } })` as needed.
+- Verify a committed, visible, unique chunks index with exactly those ordered
+  keys, simple collation and no partial filter. Startup can leave matching
+  partial, non-unique or non-simple indexes in place. If only those matches exist, keep
+  them and add `chunks.createIndex({ files_id: 1, n: 1 }, { unique: true, collation: { locale: "simple" }, name: "shadowdrop_unique_chunks" })`
+  with a distinct unused name. No `dropIndex` privilege is needed.
+- On a standalone server the package cannot confirm a hidden unique index.
+  An administrator with `collMod` can unhide an otherwise suitable index using
+  `db.runCommand({ collMod: chunks.getName(), index: { name: "<actual index name>", hidden: false } })`.
+  Keep this privilege with the administrator. Restart instances after external
+  repairs to refresh cached checks.
+
+Startup fails on connectivity or configurator errors. The MongoDB readiness
+probe checks connectivity alone. Before switching traffic, recheck the indexes
+and exercise the API with its deployed database role.
+
+1. [Upload one nonempty disposable file](CLI.md#default-upload-separate-key-share)
+   with `--json`. Record `shareId` and `uploadedFileIds[0]`.
+2. In the intended database and bucket, use the `files` and `chunks` collections
+   from the pre-start check. Substitute the uploaded file ID in the query below.
+   Expect exactly one file document and at least one chunk.
+
+   ```javascript
+   const testFileId = UUID("<uploadedFileIds[0]>")
+   files.countDocuments({ _id: testFileId })
+   chunks.countDocuments({ files_id: testFileId })
+   ```
+
+3. [Download the file](CLI.md#separate-key-download) and compare its bytes with
+   the original. Use admin credentials and `shareId` to [revoke the share and
+   run cleanup](CLI.md#share-administration). Cleanup also processes other
+   eligible data.
+4. Repeat both counts for the same `testFileId`. Both must return zero.
+
+**Stop the rollout if any check fails.**
+
+#### Investigating interrupted deletes and uncertain uploads
+
+Keep `Chaos.Mongo.GridFS.GridFSBucketProvider` at Warning or more verbose.
+GridFS logs skipped or failed abort cleanup there and returns the original
+source failure. Correlate these warnings with ShadowDrop errors for uncertain
+writes, compensation or claim release and with share cleanup and sweep
+warnings. Record the file ID, database, bucket and blob key when available.
+Sweep warnings intentionally omit blob keys and exception payloads.
+
+Stop all API replicas and background cleanup jobs and drain other writers.
+Check the **active** metadata store directly. Repository reads can hide
+reservations. Inspect the active LiteDB file offline or query the MongoDB
+primary. On replica sets compare local and majority reads. Treat failover,
+disagreement, pending writes or incomplete checks as inconclusive.
+
+- Check `uploaded_files` by both `_id` and `BlobKey`. Compare GridFS keys
+  as parsed 32-digit GUIDs regardless of letter case. Protect live reservations,
+  completed uploads and IDs in `shares.Files[].FileId` or
+  `share_operation_claims.FileIds`, even if an upload row is missing.
+- Inspect the configured GridFS bucket by Standard BSON UUID (subtype 4).
+  Compare `files._id` and `chunks.files_id`. An unreferenced complete file
+  can follow a lost completion reply. An interrupted delete can leave only
+  chunks. A repeat delete reports a missing file and leaves those chunks in place.
+- For filesystem storage record the exact key beneath `Storage:LocalRoot`.
+  For S3, `S3ObjectKey.Build` joins the normalized `Storage:S3:KeyPrefix` and
+  blob key with one slash, or uses the key alone for an empty prefix.
+
+Record candidates and preserve all data. A failed request alone cannot
+establish ownership. This investigation is read-only. GridFS recovery tooling
+and removal procedures are tracked in [#266](https://github.com/chA0s-Chris/ShadowDrop/issues/266).
 
 ### Scaling constraints
 

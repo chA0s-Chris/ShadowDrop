@@ -467,6 +467,9 @@ public sealed class UploadSweepServiceTests
 
     private sealed class AlwaysMissingBlobStorage : IBlobStorage
     {
+        public Task<UploadCompensationResult> CompensateUploadAsync(String blobKey, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
         public Task<Boolean> DeleteIfExistsAsync(String blobKey, CancellationToken cancellationToken) => Task.FromResult(false);
 
         public Task<Stream> OpenReadAsync(String blobKey, CancellationToken cancellationToken) => throw new NotSupportedException();
@@ -538,6 +541,9 @@ public sealed class UploadSweepServiceTests
             _failingBlobKey = failingBlobKey;
             _inner = inner;
         }
+
+        public Task<UploadCompensationResult> CompensateUploadAsync(String blobKey, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
 
         public Task<Boolean> DeleteIfExistsAsync(String blobKey, CancellationToken cancellationToken) =>
             String.Equals(blobKey, _failingBlobKey, StringComparison.Ordinal)
@@ -723,6 +729,9 @@ public sealed class UploadSweepServiceTests
         {
             _failure = failure;
         }
+
+        public Task<UploadCompensationResult> CompensateUploadAsync(String blobKey, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
 
         public Task<Boolean> DeleteIfExistsAsync(String blobKey, CancellationToken cancellationToken) => throw _failure;
 
